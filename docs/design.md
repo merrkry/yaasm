@@ -17,6 +17,7 @@ yaasm deploy
 yaasm deploy --locked
 yaasm deploy --bundle ./remote-bundle
 yaasm bundle --output ./remote-bundle
+yaasm bundle --output ./remote-bundle --source-tree foo=./foo-tree
 yaasm update
 yaasm update foo bar
 ```
@@ -25,7 +26,7 @@ yaasm update foo bar
 
 `update` resolves every declared network source and commits the lockfile without deploying. Source arguments restrict the forced updates to those names. Local sources cannot be update arguments. The command validates selected network skills before committing a revision, without resolving local paths or targets or cleaning deployed content. Run `deploy` to apply the updated versions.
 
-`bundle --output DIR` always requires a matching lockfile, including entries for unused sources. It never updates that lockfile. It may fetch locked Git contents. The output must be absent and its parent directory must exist. The output cannot overlap the configuration or data directory. A failed build leaves the output unpublished. The caller owns the output and must serialize writes to it.
+`bundle --output DIR [--source-tree NAME=DIR]...` always requires a matching lockfile, including entries for unused sources. It never updates that lockfile. Without `--source-tree` for a source, it may fetch locked Git contents. Each `--source-tree NAME=DIR` supplies a pre-fetched directory tree for a declared network source without invoking Git or accessing the network; `NAME` cannot be `local`, unknown, or duplicated, and `DIR` must be an existing directory without `..` components that does not overlap the output or data directory. The output must be absent and its parent directory must exist. The output cannot overlap the configuration, data, or any source tree directory. A failed build leaves the output unpublished. The caller owns the output and must serialize writes to it.
 
 The global options are:
 
@@ -259,6 +260,8 @@ remote-bundle/
 All objects are regular files. File objects contain raw Git blob bytes; symlink objects contain the original link target bytes. Git checkout filters, line-ending conversion, and the build machine's symlink support do not affect the format. Repository URLs are represented by fingerprints rather than copied into the manifest. Bundle metadata contains no absolute build paths, timestamps, or deployment links.
 
 Selected trees must have regular tracked `SKILL.md` files and no Git submodules. Bundle paths use UTF-8 and forward slashes. YAASM rejects parent components, Windows reserved names and filename characters, trailing dots or spaces, ASCII case conflicts, and files used as parent directories. Invalid paths fail the build rather than being renamed. The destination filesystem can impose further filename and path-length restrictions; restoration errors fail the source. Git LFS pointers remain pointer files.
+
+When `--source-tree NAME=DIR` is supplied to `bundle`, YAASM reads that source directly from `DIR` instead of Git while still recording its locked fingerprint and revision from `lock.toml`. Supplying `--source-tree` for every referenced network source allows fully offline bundle construction without Git. YAASM ignores a top-level `.git` entry in `DIR`, rejects nested `.git` entries inside selected skill trees, never traverses symlinks, and exports symlinks as `symlink` objects verbatim. On Unix, regular files with any execute bit (`0o111`) are recorded as `executable`; on Windows, regular files are recorded as `file` because the filesystem has no Unix executable bit.
 
 ### Offline import and lifetime
 

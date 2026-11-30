@@ -34,5 +34,31 @@ pub enum Command {
         /// Publish to a new directory. The lockfile is never changed.
         #[arg(long)]
         output: PathBuf,
+        /// Supply a pre-fetched directory tree for a named source (`<name>=<dir>`).
+        #[arg(
+            long = "source-tree",
+            value_name = "NAME=DIR",
+            value_parser = parse_source_tree
+        )]
+        source_trees: Vec<SourceTreeArg>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceTreeArg {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+fn parse_source_tree(raw: &str) -> Result<SourceTreeArg, String> {
+    let Some((name, path)) = raw.split_once('=') else {
+        return Err("expected `<name>=<dir>`".to_owned());
+    };
+    if name.is_empty() || path.is_empty() {
+        return Err("expected `<name>=<dir>`".to_owned());
+    }
+    Ok(SourceTreeArg {
+        name: name.to_owned(),
+        path: PathBuf::from(path),
+    })
 }
