@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::collections::{CandidateDir, discover_remote_skills_from_bundle, normalize_remote_rule};
 use crate::config::{CollectionConfig, Config, LOCAL_SOURCE, validate_named_collection};
 use crate::lockfile::{LockedSource, Lockfile};
-use crate::source::{MaterializedSource, SourceMaterializer};
+use crate::source::{MaterializedSource, SourceMaterializer, export_source_tree};
 
 const VERSION: u32 = 2;
 static STAGING_ID: AtomicU64 = AtomicU64::new(0);
@@ -144,6 +144,7 @@ impl Bundle {
         config: &Config,
         lock: &Lockfile,
         materializer: &SourceMaterializer,
+        source_trees: &BTreeMap<String, PathBuf>,
     ) -> Result<()> {
         match tokio::fs::symlink_metadata(output).await {
             Ok(_) => bail!("bundle output already exists: `{}`", output.display()),
@@ -167,7 +168,7 @@ impl Bundle {
             .context("failed to create bundle staging directory")?;
         let staging = BundleStaging(staging);
         bundle
-            .build_contents(&staging.0, config, lock, materializer)
+            .build_contents(&staging.0, config, lock, materializer, source_trees)
             .await?;
         tokio::fs::rename(&staging.0, output)
             .await
@@ -181,6 +182,7 @@ impl Bundle {
         config: &Config,
         lock: &Lockfile,
         materializer: &SourceMaterializer,
+        source_trees: &BTreeMap<String, PathBuf>,
     ) -> Result<()> {
         tokio::fs::create_dir(staging.join("objects")).await?;
         #[cfg(unix)]
@@ -216,18 +218,32 @@ impl Bundle {
                 .cloned()
                 .collect();
 
-            let (discovered, tracked) = materializer
-                .export_locked_source(
+            let objects_dir = staging.join("objects");
+            let (discovered, tracked) = if let Some(tree_root) = source_trees.get(name) {
+                export_source_tree(
                     name,
-                    source,
-                    &locked.revision,
+                    tree_root,
                     &explicit_paths,
                     &source_collections,
                     &explicit_folded,
-                    &staging.join("objects"),
+                    &objects_dir,
                 )
                 .await
-                .with_context(|| format!("source `{name}`"))?;
+                .with_context(|| format!("source `{name}`"))?
+            } else {
+                materializer
+                    .export_locked_source(
+                        name,
+                        source,
+                        &locked.revision,
+                        &explicit_paths,
+                        &source_collections,
+                        &explicit_folded,
+                        &objects_dir,
+                    )
+                    .await
+                    .with_context(|| format!("source `{name}`"))?
+            };
 
             for (skill_name, skill_path) in discovered {
                 validate_path(&skill_path)?;

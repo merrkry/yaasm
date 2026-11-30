@@ -796,6 +796,304 @@ fn remote_url(source: &SourceConfig) -> Result<String> {
     })
 }
 
+/// Export selected files and collection-discovered skills from a caller-provided
+/// source directory tree into `objects_dir` without invoking Git or accessing the network.
+pub async fn export_source_tree(
+    name: &str,
+    root: &Path,
+    explicit_paths: &[String],
+    collections: &[CollectionConfig],
+    explicit_folded: &BTreeMap<String, String>,
+    objects_dir: &Path,
+) -> Result<(BTreeMap<String, String>, Vec<TrackedFile>)> {
+    if explicit_paths.is_empty() && collections.is_empty() {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+
+    let discovered_skills = if collections.is_empty() {
+        BTreeMap::new()
+    } else {
+        let refs: Vec<_> = collections.iter().collect();
+        let prefixes = selected_paths(&remote_collection_prefixes(&refs)?);
+        let candidates = list_tree_candidate_dirs(root, &prefixes).await?;
+        discover_remote_skills(name, &refs, &candidates, explicit_folded)?
+    };
+
+    let mut all_paths = explicit_paths.to_vec();
+    all_paths.extend(discovered_skills.values().cloned());
+    if all_paths.is_empty() {
+        return Ok((discovered_skills, Vec::new()));
+    }
+
+    let selected = selected_paths(&all_paths);
+    let files = export_tree_files(root, &selected, objects_dir).await?;
+    Ok((discovered_skills, files))
+}
+
+async fn resolve_tree_entry(
+    root: &Path,
+    relative: &str,
+    reject_nested_git: bool,
+) -> Result<Option<(PathBuf, std::fs::Metadata)>> {
+    if relative.is_empty() || relative == "." {
+        let metadata = tokio::fs::metadata(root)
+            .await
+            .with_context(|| format!("failed to inspect `{}`", root.display()))?;
+        return Ok(Some((root.to_path_buf(), metadata)));
+    }
+
+    let mut current = root.to_path_buf();
+    let parts: Vec<&str> = relative.split('/').collect();
+    for (index, part) in parts.iter().enumerate() {
+        if *part == ".git" {
+            if index == 0 || !reject_nested_git {
+                return Ok(None);
+            }
+            bail!("selected skill tree contains unsupported `.git` entry `{relative}`");
+        }
+        current.push(part);
+        let metadata = match tokio::fs::symlink_metadata(&current).await {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to inspect `{}`", current.display()));
+            }
+        };
+        let is_last = index + 1 == parts.len();
+        if !is_last && !metadata.file_type().is_dir() {
+            // Never traverse through symlinks or non-directory entries.
+            return Ok(None);
+        }
+        if is_last {
+            return Ok(Some((current, metadata)));
+        }
+    }
+    Ok(None)
+}
+
+async fn list_tree_candidate_dirs(root: &Path, prefixes: &[String]) -> Result<Vec<CandidateDir>> {
+    let mut dirs = BTreeMap::<Vec<u8>, CandidateDir>::new();
+    for prefix in prefixes {
+        let Some((start_path, metadata)) = resolve_tree_entry(root, prefix, false).await? else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        let initial_rel = if prefix == "." || prefix.is_empty() {
+            Vec::new()
+        } else {
+            prefix.as_bytes().to_vec()
+        };
+        let mut stack = vec![(start_path, initial_rel)];
+        while let Some((dir_path, rel_bytes)) = stack.pop() {
+            let mut entries = tokio::fs::read_dir(&dir_path)
+                .await
+                .with_context(|| format!("failed to read `{}`", dir_path.display()))?;
+            let mut children = Vec::new();
+            while let Some(entry) = entries.next_entry().await? {
+                children.push(entry);
+            }
+            children.sort_by_key(|entry| entry.file_name());
+            for entry in children {
+                let name = entry.file_name();
+                if name == ".git" {
+                    continue;
+                }
+                let child_path = entry.path();
+                let child_meta = tokio::fs::symlink_metadata(&child_path)
+                    .await
+                    .with_context(|| format!("failed to inspect `{}`", child_path.display()))?;
+                if child_meta.file_type().is_file() && name == "SKILL.md" {
+                    if !rel_bytes.is_empty() {
+                        dirs.entry(rel_bytes.clone())
+                            .or_insert_with(|| CandidateDir::from_bytes(&rel_bytes));
+                    }
+                } else if child_meta.file_type().is_dir() {
+                    let name_bytes = name.as_encoded_bytes();
+                    let mut child_rel = Vec::with_capacity(rel_bytes.len() + 1 + name_bytes.len());
+                    if !rel_bytes.is_empty() {
+                        child_rel.extend_from_slice(&rel_bytes);
+                        child_rel.push(b'/');
+                    }
+                    child_rel.extend_from_slice(name_bytes);
+                    stack.push((child_path, child_rel));
+                }
+            }
+        }
+    }
+    Ok(dirs.into_values().collect())
+}
+
+async fn export_tree_files(
+    root: &Path,
+    selected: &[String],
+    objects_dir: &Path,
+) -> Result<Vec<TrackedFile>> {
+    let mut files = Vec::new();
+    let mut blob_index: u64 = 0;
+    let mut buffer = vec![0u8; 64 * 1024];
+
+    for prefix in selected {
+        let Some((entry_path, metadata)) = resolve_tree_entry(root, prefix, true).await? else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            let tracked = export_tree_entry(
+                &entry_path,
+                prefix.clone(),
+                &metadata,
+                objects_dir,
+                &mut blob_index,
+                &mut buffer,
+            )
+            .await?;
+            files.push(tracked);
+            continue;
+        }
+
+        let initial_rel = if prefix == "." || prefix.is_empty() {
+            String::new()
+        } else {
+            prefix.clone()
+        };
+        let mut stack = vec![(entry_path, initial_rel)];
+        while let Some((dir_path, rel_path)) = stack.pop() {
+            let mut entries = tokio::fs::read_dir(&dir_path)
+                .await
+                .with_context(|| format!("failed to read `{}`", dir_path.display()))?;
+            let mut children = Vec::new();
+            while let Some(entry) = entries.next_entry().await? {
+                children.push(entry);
+            }
+            children.sort_by_key(|entry| entry.file_name());
+            for entry in children {
+                let raw_name = entry.file_name();
+                let name = raw_name.to_str().context("bundle paths must be UTF-8")?;
+                if name == ".git" {
+                    if rel_path.is_empty() {
+                        continue;
+                    }
+                    bail!(
+                        "selected skill tree contains unsupported `.git` entry `{rel_path}/.git`"
+                    );
+                }
+                let child_rel = if rel_path.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{rel_path}/{name}")
+                };
+                let child_path = entry.path();
+                let child_meta = tokio::fs::symlink_metadata(&child_path)
+                    .await
+                    .with_context(|| format!("failed to inspect `{}`", child_path.display()))?;
+                if child_meta.file_type().is_dir() {
+                    stack.push((child_path, child_rel));
+                } else {
+                    let tracked = export_tree_entry(
+                        &child_path,
+                        child_rel,
+                        &child_meta,
+                        objects_dir,
+                        &mut blob_index,
+                        &mut buffer,
+                    )
+                    .await?;
+                    files.push(tracked);
+                }
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+async fn export_tree_entry(
+    entry_path: &Path,
+    rel_path: String,
+    metadata: &std::fs::Metadata,
+    objects_dir: &Path,
+    blob_index: &mut u64,
+    buffer: &mut [u8],
+) -> Result<TrackedFile> {
+    let index = *blob_index;
+    *blob_index += 1;
+    let temporary = objects_dir.join(format!(".tree-blob-{index}"));
+
+    let (mode, sha256) = if metadata.file_type().is_file() {
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 != 0 {
+                "100755"
+            } else {
+                "100644"
+            }
+        };
+        #[cfg(not(unix))]
+        let mode = "100644";
+
+        let mut input = tokio::fs::File::open(entry_path)
+            .await
+            .with_context(|| format!("failed to open `{}`", entry_path.display()))?;
+        let mut output = tokio::fs::File::create_new(&temporary).await?;
+        let mut hasher = Sha256::new();
+        loop {
+            let count = input.read(buffer).await?;
+            if count == 0 {
+                break;
+            }
+            let chunk = &buffer[..count];
+            output.write_all(chunk).await?;
+            hasher.update(chunk);
+        }
+        output.flush().await?;
+        drop(output);
+        (mode, hex::encode(hasher.finalize()))
+    } else if metadata.file_type().is_symlink() {
+        let target = tokio::fs::read_link(entry_path)
+            .await
+            .with_context(|| format!("failed to read symlink `{}`", entry_path.display()))?;
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes = target
+            .to_str()
+            .with_context(|| format!("symlink target for `{rel_path}` must be valid UTF-8"))?
+            .as_bytes()
+            .to_vec();
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        tokio::fs::write(&temporary, &bytes).await?;
+        ("120000", sha256)
+    } else {
+        bail!("unsupported filesystem entry `{rel_path}`");
+    };
+
+    let destination = objects_dir.join(&sha256);
+    if tokio::fs::try_exists(&destination).await? {
+        tokio::fs::remove_file(&temporary).await?;
+    } else {
+        tokio::fs::rename(&temporary, destination).await?;
+    }
+
+    Ok(TrackedFile {
+        path: rel_path,
+        mode: mode.to_owned(),
+        sha256,
+    })
+}
+
 fn checked_output(output: std::process::Output, label: &str) -> Result<Vec<u8>> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

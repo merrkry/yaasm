@@ -779,3 +779,435 @@ fn filesystem_aliases_cannot_follow_a_restored_symlink_out_of_staging() {
     }
     assert!(!outside.join("escaped").exists());
 }
+
+fn offline_command(temp: &Path, config: &Path, data: &Path, args: &[&str]) -> Command {
+    let bin = temp.join("offline-bin");
+    fs::create_dir_all(&bin).unwrap();
+    #[cfg(unix)]
+    for program in ["git", "gh"] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = bin.join(program);
+        fs::write(
+            &path,
+            "#!/bin/sh\nprintf attempted >> \"$YAASM_PROCESS_LOG\"\nexit 99\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut cmd = command(config, data, args);
+    cmd.env("PATH", &bin)
+        .env("YAASM_PROCESS_LOG", temp.join("offline-process.log"));
+    cmd
+}
+
+#[test]
+fn bundle_from_source_trees_runs_offline_and_matches_git_bundle() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.repository.join("collection/alpha")).unwrap();
+    fs::write(
+        fixture.repository.join("collection/alpha/SKILL.md"),
+        "alpha\n",
+    )
+    .unwrap();
+    fs::create_dir_all(fixture.repository.join("collection/draft-skip")).unwrap();
+    fs::write(
+        fixture.repository.join("collection/draft-skip/SKILL.md"),
+        "draft\n",
+    )
+    .unwrap();
+    fs::create_dir_all(fixture.repository.join("unselected-dir")).unwrap();
+    fs::write(
+        fixture.repository.join("unselected-dir/secret.txt"),
+        "do not traverse\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            fixture.repository.join("skills/demo/run"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("SKILL.md", fixture.repository.join("skills/demo/link"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            "../../unselected-dir",
+            fixture.repository.join("skills/demo/dir-link"),
+        )
+        .unwrap();
+        fs::create_dir_all(fixture.repository.join("collection/symlink-manifest")).unwrap();
+        std::os::unix::fs::symlink(
+            "../alpha/SKILL.md",
+            fixture
+                .repository
+                .join("collection/symlink-manifest/SKILL.md"),
+        )
+        .unwrap();
+    }
+    git(&fixture.repository, &["add", "."]);
+    commit(&fixture.repository);
+
+    let config_extra = "[[collections]]\nsource = \"origin\"\npaths = [\"collection/*\", \"!collection/draft-*\"]\n";
+    fixture.configure("targets = [\"${YAASM_TEST_MISSING}\"]\n", config_extra);
+    success(fixture.command(&["update"]).output().unwrap());
+
+    let git_bundle = fixture.build("git-bundle");
+    fs::remove_file(fixture.config.join(".process.lock")).unwrap();
+
+    // Passing the checked-out repository (which includes a top-level `.git`)
+    // as a read-only `--source-tree` must run strictly offline without Git.
+    let tree_bundle = fixture.temp.path().join("tree-bundle");
+    let cold_data = fixture.temp.path().join("cold-tree-builder");
+    read_only(&fixture.config, true);
+    success(
+        offline_command(
+            fixture.temp.path(),
+            &fixture.config,
+            &cold_data,
+            &["bundle", "--output"],
+        )
+        .arg(&tree_bundle)
+        .arg("--source-tree")
+        .arg(format!("origin={}", fixture.repository.display()))
+        .env_remove("HOME")
+        .output()
+        .unwrap(),
+    );
+    read_only(&fixture.config, false);
+    assert!(!fixture.temp.path().join("offline-process.log").exists());
+
+    #[cfg(unix)]
+    assert_eq!(tree(&tree_bundle), tree(&git_bundle));
+
+    #[cfg(windows)]
+    {
+        let manifest: toml::Value =
+            toml::from_str(&fs::read_to_string(tree_bundle.join("bundle.toml")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["skills"]["alpha"]["path"].as_str(),
+            Some("collection/alpha")
+        );
+        assert!(manifest["skills"].get("draft-skip").is_none());
+        let git_manifest: toml::Value =
+            toml::from_str(&fs::read_to_string(git_bundle.join("bundle.toml")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["sources"]["origin"]["locked"],
+            git_manifest["sources"]["origin"]["locked"]
+        );
+        assert_eq!(
+            manifest["sources"]["origin"]["files"]["skills/demo/binary"]["sha256"],
+            git_manifest["sources"]["origin"]["files"]["skills/demo/binary"]["sha256"]
+        );
+    }
+
+    // Verify the bundle deploys offline and preserves executable bits and symlinks.
+    let target = fixture.temp.path().join("target");
+    fixture.configure(
+        &format!(
+            "targets = [{}]\n",
+            toml::Value::String(target.to_string_lossy().into_owned())
+        ),
+        config_extra,
+    );
+    let deploy_data = fixture.temp.path().join("deploy-data");
+    let deploy_output = fixture
+        .offline(&deploy_data, &tree_bundle)
+        .output()
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        success(deploy_output);
+        assert_eq!(
+            fs::read_to_string(target.join("alpha/SKILL.md")).unwrap(),
+            "alpha\n"
+        );
+        assert!(!target.join("draft-skip").exists());
+        assert!(!target.join("symlink-manifest").exists());
+        assert_eq!(
+            fs::metadata(target.join("demo/run"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0o111
+        );
+        assert_eq!(
+            fs::read_link(target.join("demo/link")).unwrap(),
+            Path::new("SKILL.md")
+        );
+        assert_eq!(
+            fs::read_link(target.join("demo/dir-link")).unwrap(),
+            Path::new("../../unselected-dir")
+        );
+    }
+    #[cfg(windows)]
+    {
+        success(deploy_output);
+        assert_eq!(
+            fs::read_to_string(target.join("alpha/SKILL.md")).unwrap(),
+            "alpha\n"
+        );
+        assert!(!target.join("draft-skip").exists());
+    }
+
+    // Also verify partial overrides: one source from `--source-tree`, a sibling via Git.
+    let sibling_repo = fixture.temp.path().join("sibling-repo");
+    fs::create_dir_all(sibling_repo.join("skills/other")).unwrap();
+    git(&sibling_repo, &["init", "-b", "main"]);
+    fs::write(sibling_repo.join("skills/other/SKILL.md"), "sibling\n").unwrap();
+    git(&sibling_repo, &["add", "."]);
+    commit(&sibling_repo);
+    fixture.configure(
+        "targets = []\n",
+        &format!(
+            "{config_extra}[sources.second]\ngit = {}\nref = \"main\"\n[skills.other]\nsource = \"second\"\npath = \"skills/other\"\n",
+            toml::Value::String(sibling_repo.to_string_lossy().into_owned())
+        ),
+    );
+    success(fixture.command(&["update"]).output().unwrap());
+    let hybrid_bundle = fixture.temp.path().join("hybrid-bundle");
+    success(
+        fixture
+            .command(&["bundle", "--output"])
+            .arg(&hybrid_bundle)
+            .arg("--source-tree")
+            .arg(format!("origin={}", fixture.repository.display()))
+            .output()
+            .unwrap(),
+    );
+    let hybrid_manifest: toml::Value =
+        toml::from_str(&fs::read_to_string(hybrid_bundle.join("bundle.toml")).unwrap()).unwrap();
+    assert_eq!(
+        hybrid_manifest["skills"]["other"]["source"].as_str(),
+        Some("second")
+    );
+}
+
+#[test]
+fn bundle_source_tree_validates_inputs_and_rejects_nested_git_and_symlink_escapes() {
+    let fixture = Fixture::new();
+    let output = fixture.temp.path().join("out-bundle");
+
+    // Malformed CLI syntax -> exit code 2.
+    for bad in ["missing-equals", "=/tmp", "origin="] {
+        let result = fixture
+            .command(&["bundle", "--output"])
+            .arg(&output)
+            .arg("--source-tree")
+            .arg(bad)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "expected usage error for `{bad}`, stderr: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    // Unknown and reserved `local` source names.
+    for bad_name in ["unknown", "local"] {
+        failure(
+            fixture
+                .command(&["bundle", "--output"])
+                .arg(&output)
+                .arg("--source-tree")
+                .arg(format!("{bad_name}={}", fixture.repository.display()))
+                .output()
+                .unwrap(),
+            "unknown or local source",
+        );
+    }
+
+    // Duplicate `--source-tree` for the same source.
+    failure(
+        fixture
+            .command(&["bundle", "--output"])
+            .arg(&output)
+            .arg("--source-tree")
+            .arg(format!("origin={}", fixture.repository.display()))
+            .arg("--source-tree")
+            .arg(format!("origin={}", fixture.repository.display()))
+            .output()
+            .unwrap(),
+        "duplicate --source-tree",
+    );
+
+    // Parent components `..` rejected.
+    failure(
+        fixture
+            .command(&["bundle", "--output"])
+            .arg(&output)
+            .arg("--source-tree")
+            .arg("origin=../repository")
+            .output()
+            .unwrap(),
+        "`..`",
+    );
+
+    // Non-directory path rejected.
+    let file_path = fixture.temp.path().join("not-a-dir");
+    fs::write(&file_path, "plain file").unwrap();
+    failure(
+        fixture
+            .command(&["bundle", "--output"])
+            .arg(&output)
+            .arg("--source-tree")
+            .arg(format!("origin={}", file_path.display()))
+            .output()
+            .unwrap(),
+        "not a directory",
+    );
+
+    // Overlap with `--output` and `--data-dir` rejected.
+    failure(
+        fixture
+            .command(&["bundle", "--output"])
+            .arg(fixture.repository.join("nested-output"))
+            .arg("--source-tree")
+            .arg(format!("origin={}", fixture.repository.display()))
+            .output()
+            .unwrap(),
+        "paths must not be equal or nested",
+    );
+    failure(
+        fixture
+            .command(&["bundle", "--output"])
+            .arg(&output)
+            .arg("--source-tree")
+            .arg(format!("origin={}", fixture.data.display()))
+            .output()
+            .unwrap(),
+        "paths must not be equal or nested",
+    );
+
+    // An overlapping source tree under `data/.staging` must be rejected before
+    // `clean_staging` runs, leaving its contents intact.
+    let staged_tree = fixture.data.join(".staging/precious");
+    fs::create_dir_all(staged_tree.join("skills/demo")).unwrap();
+    fs::write(staged_tree.join("skills/demo/SKILL.md"), "keep me\n").unwrap();
+    failure(
+        fixture
+            .command(&["bundle", "--output"])
+            .arg(&output)
+            .arg("--source-tree")
+            .arg(format!("origin={}", staged_tree.display()))
+            .output()
+            .unwrap(),
+        "paths must not be equal or nested",
+    );
+    assert_eq!(
+        fs::read_to_string(staged_tree.join("skills/demo/SKILL.md")).unwrap(),
+        "keep me\n"
+    );
+
+    // Nested `.git` inside a selected skill directory is rejected.
+    let nested_git_tree = fixture.temp.path().join("nested-git-tree");
+    fs::create_dir_all(nested_git_tree.join("skills/demo/sub/.git")).unwrap();
+    fs::write(nested_git_tree.join("skills/demo/SKILL.md"), "demo\n").unwrap();
+    failure(
+        offline_command(
+            fixture.temp.path(),
+            &fixture.config,
+            &fixture.data,
+            &["bundle", "--output"],
+        )
+        .arg(&output)
+        .arg("--source-tree")
+        .arg(format!("origin={}", nested_git_tree.display()))
+        .output()
+        .unwrap(),
+        "unsupported `.git` entry",
+    );
+    assert!(!output.exists());
+
+    // Root skill (`path = "."`) ignores top-level `.git` but rejects nested `.git`.
+    let root_config = fixture.temp.path().join("root-config");
+    let root_tree = fixture.temp.path().join("root-tree");
+    fs::create_dir_all(&root_config).unwrap();
+    fs::create_dir_all(root_tree.join(".git")).unwrap();
+    fs::write(root_tree.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(root_tree.join("SKILL.md"), "root skill\n").unwrap();
+    fs::copy(
+        fixture.config.join("lock.toml"),
+        root_config.join("lock.toml"),
+    )
+    .unwrap();
+    let base_config = fs::read_to_string(fixture.config.join("config.toml")).unwrap();
+    fs::write(
+        root_config.join("config.toml"),
+        base_config.replace("path = \"skills/demo\"", "path = \".\""),
+    )
+    .unwrap();
+    let root_bundle = fixture.temp.path().join("root-bundle");
+    read_only(&root_tree, true);
+    success(
+        offline_command(
+            fixture.temp.path(),
+            &root_config,
+            &fixture.data,
+            &["bundle", "--output"],
+        )
+        .arg(&root_bundle)
+        .arg("--source-tree")
+        .arg(format!("origin={}", root_tree.display()))
+        .output()
+        .unwrap(),
+    );
+    read_only(&root_tree, false);
+    let root_manifest: toml::Value =
+        toml::from_str(&fs::read_to_string(root_bundle.join("bundle.toml")).unwrap()).unwrap();
+    let root_files = root_manifest["sources"]["origin"]["files"]
+        .as_table()
+        .unwrap();
+    assert!(root_files.contains_key("SKILL.md"));
+    assert!(!root_files.keys().any(|k| k.starts_with(".git")));
+
+    #[cfg(unix)]
+    {
+        // Intermediate symlink cannot escape the source tree.
+        let outside = fixture.temp.path().join("outside-skills");
+        fs::create_dir_all(outside.join("demo")).unwrap();
+        fs::write(outside.join("demo/SKILL.md"), "escaped\n").unwrap();
+        let escape_tree = fixture.temp.path().join("escape-tree");
+        fs::create_dir_all(&escape_tree).unwrap();
+        std::os::unix::fs::symlink(&outside, escape_tree.join("skills")).unwrap();
+        failure(
+            offline_command(
+                fixture.temp.path(),
+                &fixture.config,
+                &fixture.data,
+                &["bundle", "--output"],
+            )
+            .arg(&output)
+            .arg("--source-tree")
+            .arg(format!("origin={}", escape_tree.display()))
+            .output()
+            .unwrap(),
+            "no regular SKILL.md",
+        );
+
+        // Symlinked SKILL.md is rejected.
+        let symlink_skill_tree = fixture.temp.path().join("symlink-skill-tree");
+        fs::create_dir_all(symlink_skill_tree.join("skills/demo")).unwrap();
+        fs::write(symlink_skill_tree.join("skills/demo/real.md"), "body\n").unwrap();
+        std::os::unix::fs::symlink("real.md", symlink_skill_tree.join("skills/demo/SKILL.md"))
+            .unwrap();
+        failure(
+            offline_command(
+                fixture.temp.path(),
+                &fixture.config,
+                &fixture.data,
+                &["bundle", "--output"],
+            )
+            .arg(&output)
+            .arg("--source-tree")
+            .arg(format!("origin={}", symlink_skill_tree.display()))
+            .output()
+            .unwrap(),
+            "no regular SKILL.md",
+        );
+    }
+}

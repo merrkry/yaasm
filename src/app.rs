@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::bundle::{Bundle, RemoteSkill};
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, SourceTreeArg};
 use crate::collections::{LocalRule, discover_local_collection, parse_local_rule};
 use crate::config::{CollectionConfig, Config, LOCAL_SOURCE};
 use crate::links::{
@@ -106,6 +106,35 @@ async fn run_inner(cli: Cli, output: &Output) -> Result<()> {
     } else {
         None
     };
+    // Resolve bundle paths before initializing or cleaning `data_dir` so an
+    // overlapping `--output` or `--source-tree` (for example under `.staging`)
+    // is rejected before any workspace mutation.
+    let bundle_inputs = if let Command::Bundle {
+        output: destination,
+        source_trees,
+    } = &cli.command
+    {
+        let current_dir = env::current_dir()?;
+        let destination = absolute_without_parent(&current_dir, destination)?;
+        let parent = tokio::fs::canonicalize(
+            destination
+                .parent()
+                .context("bundle output has no parent")?,
+        )
+        .await?;
+        let destination = parent.join(
+            destination
+                .file_name()
+                .context("bundle output has no name")?,
+        );
+        reject_overlap(&destination, &paths.config_dir)?;
+        reject_overlap(&destination, &paths.data_dir)?;
+        let resolved_trees =
+            resolve_source_trees(source_trees, &current_dir, &destination, &paths.data_dir).await?;
+        Some((destination, resolved_trees))
+    } else {
+        None
+    };
     tokio::fs::create_dir_all(&paths.data_dir).await?;
     paths.data_dir = tokio::fs::canonicalize(&paths.data_dir).await?;
     let _locks = if read_only_config {
@@ -125,28 +154,16 @@ async fn run_inner(cli: Cli, output: &Output) -> Result<()> {
     };
     let mut lock = Lockfile::load_if_exists(&paths.config_dir.join("lock.toml")).await?;
 
-    if let Command::Bundle {
-        output: destination,
-    } = &cli.command
-    {
+    if let Some((destination, resolved_trees)) = bundle_inputs {
         validate_locked(&config, &lock)?;
-        let destination = absolute_without_parent(&env::current_dir()?, destination)?;
-        let parent = tokio::fs::canonicalize(
-            destination
-                .parent()
-                .context("bundle output has no parent")?,
-        )
-        .await?;
-        let destination = parent.join(
-            destination
-                .file_name()
-                .context("bundle output has no name")?,
-        );
-        reject_overlap(&destination, &paths.config_dir)?;
-        reject_overlap(&destination, &paths.data_dir)?;
+        for name in resolved_trees.keys() {
+            if !config.sources.contains_key(name) {
+                bail!("unknown or local source `{name}` for --source-tree");
+            }
+        }
         output.phase("Building remote bundle");
         let materializer = SourceMaterializer::new(paths.data_dir.clone(), cli.jobs);
-        Bundle::build(&destination, &config, &lock, &materializer).await?;
+        Bundle::build(&destination, &config, &lock, &materializer, &resolved_trees).await?;
         output.finish();
         println!("Bundle written to {}", destination.display());
         return Ok(());
@@ -805,6 +822,50 @@ fn validate_locked(config: &Config, lock: &Lockfile) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn resolve_source_trees(
+    args: &[SourceTreeArg],
+    current_dir: &Path,
+    destination: &Path,
+    data_dir: &Path,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut resolved = BTreeMap::new();
+    for arg in args {
+        if arg.name.eq_ignore_ascii_case(LOCAL_SOURCE) {
+            bail!("unknown or local source `{}` for --source-tree", arg.name);
+        }
+        if resolved.contains_key(&arg.name) {
+            bail!("duplicate --source-tree for source `{}`", arg.name);
+        }
+        let absolute = absolute_without_parent(current_dir, &arg.path)
+            .with_context(|| format!("invalid --source-tree path for source `{}`", arg.name))?;
+        let canonical = tokio::fs::canonicalize(&absolute).await.with_context(|| {
+            format!(
+                "failed to open source tree for `{}`: `{}`",
+                arg.name,
+                absolute.display()
+            )
+        })?;
+        let metadata = tokio::fs::metadata(&canonical).await.with_context(|| {
+            format!(
+                "failed to inspect source tree for `{}`: `{}`",
+                arg.name,
+                canonical.display()
+            )
+        })?;
+        if !metadata.is_dir() {
+            bail!(
+                "source tree for `{}` is not a directory: `{}`",
+                arg.name,
+                canonical.display()
+            );
+        }
+        reject_overlap(&canonical, destination)?;
+        reject_overlap(&canonical, data_dir)?;
+        resolved.insert(arg.name.clone(), canonical);
+    }
+    Ok(resolved)
 }
 
 fn network_paths(config: &Config) -> BTreeMap<String, Vec<String>> {

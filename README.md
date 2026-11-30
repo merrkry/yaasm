@@ -41,14 +41,15 @@ For Windows deployment, select remote sources without upstream symlinks. See [th
 
 ## Use immutable build inputs
 
-For a sandbox or Nix build, supply read-only `config.toml` and `lock.toml` and a separate writable workspace. For example, with `config` pointing to that input directory:
+For a sandbox or Nix build, supply read-only `config.toml` and `lock.toml` and a separate writable workspace. When your build system fetches each locked source tree itself, pass `--source-tree <name>=<dir>` to build the bundle strictly offline without Git or network access:
 
 ```sh
 yaasm --config-dir "$config" --data-dir "$TMPDIR/yaasm-build" \
-	bundle --output "$TMPDIR/remote-bundle"
+	bundle --output "$TMPDIR/remote-bundle" \
+	--source-tree origin="$origin_tree"
 ```
 
-Save or copy the resulting directory to your build output. Allow Git and network access during construction. Local skill paths need not exist.
+Without `--source-tree`, `bundle` fetches locked revisions through Git and requires Git and network access during construction. Save or copy the resulting directory to your build output. Local skill paths need not exist.
 
 On the deployment machine, apply its configuration and writable local skill bodies, then run `deploy --bundle` with its own data directory. Keep configuration, lockfile, and bundle inputs stable during each invocation, as required by [the locking contract](docs/design.md#concurrency-and-interruption).
 
