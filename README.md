@@ -33,6 +33,8 @@ Deploy offline:
 yaasm deploy --bundle ./remote-bundle
 ```
 
+`--source <name>` can be repeated on `bundle` to emit a bundle for a subset of sources, and `--bundle <dir>` can be repeated on `deploy` to combine disjoint bundles covering all locked sources. A per-source bundle built from a single-source slice of `config.toml` and `lock.toml` produces the same output and composes identically with `--bundle`.
+
 Local skills keep their live paths, so edits to their bodies are immediately visible through the links.
 
 After a successful deployment, you can remove the input bundle without breaking deployed skills. Keep a copy for future offline deployment invocations.

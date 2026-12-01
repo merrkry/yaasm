@@ -12,7 +12,7 @@ use crate::config::{CollectionConfig, Config, LOCAL_SOURCE, validate_named_colle
 use crate::lockfile::{LockedSource, Lockfile};
 use crate::source::{MaterializedSource, SourceMaterializer, export_source_tree};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 static STAGING_ID: AtomicU64 = AtomicU64::new(0);
 
 struct BundleStaging(std::path::PathBuf);
@@ -27,14 +27,26 @@ impl Drop for BundleStaging {
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
     version: u32,
-    selection_fingerprint: String,
     sources: BTreeMap<String, BundleSource>,
     skills: BTreeMap<String, RemoteSkill>,
+}
+
+#[derive(Debug)]
+pub struct BundleSet {
+    sources: BTreeMap<String, LoadedBundleSource>,
+    skills: BTreeMap<String, RemoteSkill>,
+}
+
+#[derive(Debug)]
+struct LoadedBundleSource {
+    root: PathBuf,
+    source: BundleSource,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BundleSource {
+    selection_fingerprint: String,
     locked: LockedSource,
     files: BTreeMap<String, BundleFile>,
 }
@@ -93,11 +105,52 @@ fn explicit_remote_skills(config: &Config) -> Result<BTreeMap<String, RemoteSkil
     Ok(skills)
 }
 
-fn selection_fingerprint(
+fn source_selection_fingerprint(
+    source_name: &str,
     config: &Config,
     explicit_skills: &BTreeMap<String, RemoteSkill>,
 ) -> Result<String> {
+    let source_explicit: Vec<(&String, &String)> = explicit_skills
+        .iter()
+        .filter(|(_, skill)| skill.source == source_name)
+        .map(|(name, skill)| (name, &skill.path))
+        .collect();
+
     let mut canonical_collections = Vec::new();
+    for collection in &config.collections {
+        if collection.source != source_name {
+            continue;
+        }
+        // Rule order inside `paths` is significant because `!` negations apply in order.
+        let mut rules = Vec::with_capacity(collection.paths.len());
+        for raw in &collection.paths {
+            let rule = normalize_remote_rule(raw)?;
+            rules.push((rule.negated, rule.pattern));
+        }
+        canonical_collections.push(rules);
+    }
+    canonical_collections.sort();
+
+    let mut hasher = Sha256::new();
+    hash_field(&mut hasher, b"yaasm-bundle-source-selection-v1");
+    hash_field(&mut hasher, source_name.as_bytes());
+    hash_len(&mut hasher, source_explicit.len());
+    for (name, path) in source_explicit {
+        hash_field(&mut hasher, name.as_bytes());
+        hash_field(&mut hasher, path.as_bytes());
+    }
+    hash_len(&mut hasher, canonical_collections.len());
+    for rules in &canonical_collections {
+        hash_len(&mut hasher, rules.len());
+        for (negated, pattern) in rules {
+            hash_field(&mut hasher, if *negated { b"negated" } else { b"positive" });
+            hash_field(&mut hasher, pattern.as_bytes());
+        }
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+fn validate_remote_collections(config: &Config) -> Result<()> {
     for collection in &config.collections {
         if collection.source == LOCAL_SOURCE {
             continue;
@@ -108,34 +161,11 @@ fn selection_fingerprint(
                 collection.source
             );
         }
-        // Rule order inside `paths` is significant because `!` negations apply in order.
-        let mut rules = Vec::with_capacity(collection.paths.len());
         for raw in &collection.paths {
-            let rule = normalize_remote_rule(raw)?;
-            rules.push((rule.negated, rule.pattern));
-        }
-        canonical_collections.push((collection.source.clone(), rules));
-    }
-    canonical_collections.sort();
-
-    let mut hasher = Sha256::new();
-    hash_field(&mut hasher, b"yaasm-bundle-selection-v1");
-    hash_len(&mut hasher, explicit_skills.len());
-    for (name, skill) in explicit_skills {
-        hash_field(&mut hasher, name.as_bytes());
-        hash_field(&mut hasher, skill.source.as_bytes());
-        hash_field(&mut hasher, skill.path.as_bytes());
-    }
-    hash_len(&mut hasher, canonical_collections.len());
-    for (source, rules) in &canonical_collections {
-        hash_field(&mut hasher, source.as_bytes());
-        hash_len(&mut hasher, rules.len());
-        for (negated, pattern) in rules {
-            hash_field(&mut hasher, if *negated { b"negated" } else { b"positive" });
-            hash_field(&mut hasher, pattern.as_bytes());
+            normalize_remote_rule(raw)?;
         }
     }
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    Ok(())
 }
 
 impl Bundle {
@@ -145,19 +175,24 @@ impl Bundle {
         lock: &Lockfile,
         materializer: &SourceMaterializer,
         source_trees: &BTreeMap<String, PathBuf>,
+        selected_sources: &BTreeSet<String>,
     ) -> Result<()> {
         match tokio::fs::symlink_metadata(output).await {
             Ok(_) => bail!("bundle output already exists: `{}`", output.display()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("failed to inspect bundle output"),
         }
-        let explicit = explicit_remote_skills(config)?;
-        let fingerprint = selection_fingerprint(config, &explicit)?;
+        let all_explicit = explicit_remote_skills(config)?;
+        validate_remote_collections(config)?;
+        let selected_explicit: BTreeMap<String, RemoteSkill> = all_explicit
+            .iter()
+            .filter(|(_, skill)| selected_sources.contains(&skill.source))
+            .map(|(name, skill)| (name.clone(), skill.clone()))
+            .collect();
         let mut bundle = Self {
             version: VERSION,
-            selection_fingerprint: fingerprint,
             sources: BTreeMap::new(),
-            skills: explicit,
+            skills: selected_explicit,
         };
         let parent = output.parent().context("bundle output has no parent")?;
         // A sibling staging directory keeps publication on the same filesystem.
@@ -168,7 +203,15 @@ impl Bundle {
             .context("failed to create bundle staging directory")?;
         let staging = BundleStaging(staging);
         bundle
-            .build_contents(&staging.0, config, lock, materializer, source_trees)
+            .build_contents(
+                &staging.0,
+                config,
+                lock,
+                materializer,
+                source_trees,
+                selected_sources,
+                &all_explicit,
+            )
             .await?;
         tokio::fs::rename(&staging.0, output)
             .await
@@ -176,6 +219,7 @@ impl Bundle {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build_contents(
         &mut self,
         staging: &Path,
@@ -183,6 +227,8 @@ impl Bundle {
         lock: &Lockfile,
         materializer: &SourceMaterializer,
         source_trees: &BTreeMap<String, PathBuf>,
+        selected_sources: &BTreeSet<String>,
+        all_explicit: &BTreeMap<String, RemoteSkill>,
     ) -> Result<()> {
         tokio::fs::create_dir(staging.join("objects")).await?;
         #[cfg(unix)]
@@ -190,14 +236,16 @@ impl Bundle {
             set_mode(staging, 0o755).await?;
             set_mode(&staging.join("objects"), 0o755).await?;
         }
-        let explicit_folded: BTreeMap<String, String> = self
-            .skills
+        let explicit_folded: BTreeMap<String, String> = all_explicit
             .keys()
             .map(|name| (name.to_ascii_lowercase(), name.clone()))
             .collect();
         let mut all_folded = explicit_folded.clone();
 
         for (name, source) in &config.sources {
+            if !selected_sources.contains(name) {
+                continue;
+            }
             let locked = lock.sources[name].clone();
             let explicit_paths: Vec<_> = self
                 .skills
@@ -276,8 +324,13 @@ impl Bundle {
                 set_mode(&staging.join("objects").join(&sha256), 0o644).await?;
                 files.insert(file.path, BundleFile { kind, sha256 });
             }
-            let source = BundleSource { locked, files };
-            self.validate_source(name, &source, config)?;
+            let selection_fingerprint = source_selection_fingerprint(name, config, all_explicit)?;
+            let source = BundleSource {
+                selection_fingerprint,
+                locked,
+                files,
+            };
+            validate_source(name, &source, &self.skills, config)?;
             self.sources.insert(name.clone(), source);
         }
         tokio::fs::write(staging.join("bundle.toml"), toml::to_string_pretty(self)?).await?;
@@ -285,39 +338,75 @@ impl Bundle {
         set_mode(&staging.join("bundle.toml"), 0o644).await?;
         Ok(())
     }
+}
 
-    pub async fn load(root: &Path, config: &Config, lock: &Lockfile) -> Result<Self> {
-        let input = tokio::fs::read_to_string(root.join("bundle.toml"))
-            .await
-            .context("failed to read bundle.toml")?;
-        let bundle: Self = toml::from_str(&input).context("invalid bundle manifest")?;
-        if bundle.version != VERSION {
-            bail!("unsupported bundle version {}", bundle.version);
-        }
-        let identities: BTreeMap<_, _> = bundle
-            .sources
-            .iter()
-            .map(|(name, source)| (name, &source.locked))
-            .collect();
-        let expected: BTreeMap<_, _> = lock.sources.iter().collect();
+impl BundleSet {
+    pub async fn load(roots: &[PathBuf], config: &Config, lock: &Lockfile) -> Result<Self> {
         let explicit = explicit_remote_skills(config)?;
-        let expected_selection = selection_fingerprint(config, &explicit)?;
-        if identities != expected || bundle.selection_fingerprint != expected_selection {
-            bail!("bundle does not match remote configuration and lockfile");
-        }
+        validate_remote_collections(config)?;
         let collection_sources: BTreeSet<&str> = config
             .collections
             .iter()
             .filter(|collection| collection.source != LOCAL_SOURCE)
             .map(|collection| collection.source.as_str())
             .collect();
-        for (name, skill) in &bundle.skills {
-            if !bundle.sources.contains_key(&skill.source) {
-                bail!(
-                    "bundle skill `{name}` references unknown source `{}`",
-                    skill.source
+
+        let mut sources = BTreeMap::<String, LoadedBundleSource>::new();
+        let mut skills = BTreeMap::<String, RemoteSkill>::new();
+        let mut skill_folded = BTreeMap::<String, String>::new();
+
+        for root in roots {
+            let input = tokio::fs::read_to_string(root.join("bundle.toml"))
+                .await
+                .with_context(|| format!("failed to read bundle.toml in `{}`", root.display()))?;
+            let bundle: Bundle = toml::from_str(&input).context("invalid bundle manifest")?;
+            if bundle.version != VERSION {
+                bail!("unsupported bundle version {}", bundle.version);
+            }
+            for (name, skill) in &bundle.skills {
+                if !bundle.sources.contains_key(&skill.source) {
+                    bail!(
+                        "bundle skill `{name}` references unknown source `{}`",
+                        skill.source
+                    );
+                }
+            }
+            for (name, source) in bundle.sources {
+                if sources.contains_key(&name) {
+                    bail!("duplicate bundle source `{name}`");
+                }
+                sources.insert(
+                    name,
+                    LoadedBundleSource {
+                        root: root.clone(),
+                        source,
+                    },
                 );
             }
+            for (name, skill) in bundle.skills {
+                let lower = name.to_ascii_lowercase();
+                if let Some(existing) = skill_folded.insert(lower, name.clone()) {
+                    bail!("bundle skill `{name}` conflicts with `{existing}`");
+                }
+                skills.insert(name, skill);
+            }
+        }
+
+        let identities: BTreeMap<_, _> = sources
+            .iter()
+            .map(|(name, entry)| (name, &entry.source.locked))
+            .collect();
+        let expected: BTreeMap<_, _> = lock.sources.iter().collect();
+        if identities != expected {
+            bail!("bundle does not match remote configuration and lockfile");
+        }
+        for (name, entry) in &sources {
+            let expected_selection = source_selection_fingerprint(name, config, &explicit)?;
+            if entry.source.selection_fingerprint != expected_selection {
+                bail!("bundle does not match remote configuration and lockfile");
+            }
+        }
+        for (name, skill) in &skills {
             match explicit.get(name) {
                 Some(expected_skill) if expected_skill != skill => {
                     bail!("bundle does not match remote configuration and lockfile");
@@ -329,107 +418,15 @@ impl Bundle {
             }
         }
         for (name, expected_skill) in &explicit {
-            if bundle.skills.get(name) != Some(expected_skill) {
+            if skills.get(name) != Some(expected_skill) {
                 bail!("bundle does not match remote configuration and lockfile");
             }
         }
-        Ok(bundle)
+        Ok(Self { sources, skills })
     }
 
     pub fn skills(&self) -> &BTreeMap<String, RemoteSkill> {
         &self.skills
-    }
-
-    fn validate_source(&self, name: &str, source: &BundleSource, config: &Config) -> Result<()> {
-        let mut folded = BTreeMap::new();
-        for (path, file) in &source.files {
-            validate_path(path)?;
-            if file.sha256.len() != 64
-                || !file
-                    .sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
-                bail!("invalid bundle object digest for `{path}`");
-            }
-            let mut prefix = String::new();
-            for part in path.split('/') {
-                if !prefix.is_empty() {
-                    if source.files.contains_key(&prefix) {
-                        bail!("bundle file is also a parent directory: `{prefix}`");
-                    }
-                    prefix.push('/');
-                }
-                prefix.push_str(part);
-                if let Some(previous) = folded.insert(prefix.to_ascii_lowercase(), prefix.clone())
-                    && previous != prefix
-                {
-                    bail!(
-                        "bundle paths conflict under ASCII case folding: `{previous}` and `{prefix}`"
-                    );
-                }
-            }
-        }
-        validate_named_collection(
-            "skill",
-            self.skills
-                .iter()
-                .filter(|(_, skill)| skill.source == name)
-                .map(|(skill_name, _)| skill_name),
-        )?;
-        for skill in self.skills.values().filter(|skill| skill.source == name) {
-            if !skill.path.is_empty() {
-                validate_path(&skill.path)?;
-            }
-            let manifest = if skill.path.is_empty() {
-                "SKILL.md".into()
-            } else {
-                format!("{}/SKILL.md", skill.path)
-            };
-            match source.files.get(&manifest) {
-                Some(file) if file.kind != FileKind::Symlink => {}
-                _ => bail!("bundle skill `{}` has no regular SKILL.md", skill.path),
-            }
-        }
-        let source_collections: Vec<&CollectionConfig> = config
-            .collections
-            .iter()
-            .filter(|collection| collection.source == name)
-            .collect();
-        if !source_collections.is_empty() {
-            let explicit = explicit_remote_skills(config)?;
-            let explicit_folded: BTreeMap<String, String> = explicit
-                .keys()
-                .map(|skill_name| (skill_name.to_ascii_lowercase(), skill_name.clone()))
-                .collect();
-            let candidate_dirs: Vec<CandidateDir> = source
-                .files
-                .iter()
-                .filter(|(_, file)| file.kind != FileKind::Symlink)
-                .filter_map(|(path, _)| path.strip_suffix("/SKILL.md"))
-                .filter(|dir| !dir.is_empty())
-                .map(|dir| CandidateDir::utf8(dir.to_owned()))
-                .collect();
-            let expected_discovered = discover_remote_skills_from_bundle(
-                name,
-                &source_collections,
-                &candidate_dirs,
-                &explicit_folded,
-            )
-            .context("bundle does not match remote configuration and lockfile")?;
-            let actual_discovered: BTreeMap<String, String> = self
-                .skills
-                .iter()
-                .filter(|(skill_name, skill)| {
-                    skill.source == name && !explicit.contains_key(*skill_name)
-                })
-                .map(|(skill_name, skill)| (skill_name.clone(), skill.path.clone()))
-                .collect();
-            if actual_discovered != expected_discovered {
-                bail!("bundle does not match remote configuration and lockfile");
-            }
-        }
-        Ok(())
     }
 
     pub fn source_names(&self) -> impl Iterator<Item = &String> {
@@ -438,13 +435,14 @@ impl Bundle {
 
     pub async fn import_source(
         &self,
-        root: &Path,
         data: &Path,
         name: &str,
         config: &Config,
     ) -> Result<MaterializedSource> {
-        let source = &self.sources[name];
-        self.validate_source(name, source, config)?;
+        let loaded = &self.sources[name];
+        let root = &loaded.root;
+        let source = &loaded.source;
+        validate_source(name, source, &self.skills, config)?;
         #[cfg(windows)]
         if let Some((path, _)) = source
             .files
@@ -542,6 +540,102 @@ impl Bundle {
             discovered_skills: BTreeMap::new(),
         })
     }
+}
+
+fn validate_source(
+    name: &str,
+    source: &BundleSource,
+    skills: &BTreeMap<String, RemoteSkill>,
+    config: &Config,
+) -> Result<()> {
+    let mut folded = BTreeMap::new();
+    for (path, file) in &source.files {
+        validate_path(path)?;
+        if file.sha256.len() != 64
+            || !file
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            bail!("invalid bundle object digest for `{path}`");
+        }
+        let mut prefix = String::new();
+        for part in path.split('/') {
+            if !prefix.is_empty() {
+                if source.files.contains_key(&prefix) {
+                    bail!("bundle file is also a parent directory: `{prefix}`");
+                }
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if let Some(previous) = folded.insert(prefix.to_ascii_lowercase(), prefix.clone())
+                && previous != prefix
+            {
+                bail!(
+                    "bundle paths conflict under ASCII case folding: `{previous}` and `{prefix}`"
+                );
+            }
+        }
+    }
+    validate_named_collection(
+        "skill",
+        skills
+            .iter()
+            .filter(|(_, skill)| skill.source == name)
+            .map(|(skill_name, _)| skill_name),
+    )?;
+    for skill in skills.values().filter(|skill| skill.source == name) {
+        if !skill.path.is_empty() {
+            validate_path(&skill.path)?;
+        }
+        let manifest = if skill.path.is_empty() {
+            "SKILL.md".into()
+        } else {
+            format!("{}/SKILL.md", skill.path)
+        };
+        match source.files.get(&manifest) {
+            Some(file) if file.kind != FileKind::Symlink => {}
+            _ => bail!("bundle skill `{}` has no regular SKILL.md", skill.path),
+        }
+    }
+    let source_collections: Vec<&CollectionConfig> = config
+        .collections
+        .iter()
+        .filter(|collection| collection.source == name)
+        .collect();
+    if !source_collections.is_empty() {
+        let explicit = explicit_remote_skills(config)?;
+        let explicit_folded: BTreeMap<String, String> = explicit
+            .keys()
+            .map(|skill_name| (skill_name.to_ascii_lowercase(), skill_name.clone()))
+            .collect();
+        let candidate_dirs: Vec<CandidateDir> = source
+            .files
+            .iter()
+            .filter(|(_, file)| file.kind != FileKind::Symlink)
+            .filter_map(|(path, _)| path.strip_suffix("/SKILL.md"))
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| CandidateDir::utf8(dir.to_owned()))
+            .collect();
+        let expected_discovered = discover_remote_skills_from_bundle(
+            name,
+            &source_collections,
+            &candidate_dirs,
+            &explicit_folded,
+        )
+        .context("bundle does not match remote configuration and lockfile")?;
+        let actual_discovered: BTreeMap<String, String> = skills
+            .iter()
+            .filter(|(skill_name, skill)| {
+                skill.source == name && !explicit.contains_key(*skill_name)
+            })
+            .map(|(skill_name, skill)| (skill_name.clone(), skill.path.clone()))
+            .collect();
+        if actual_discovered != expected_discovered {
+            bail!("bundle does not match remote configuration and lockfile");
+        }
+    }
+    Ok(())
 }
 
 fn digest(bytes: &[u8]) -> String {

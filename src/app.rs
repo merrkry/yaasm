@@ -8,7 +8,7 @@ use atomic_write_file::AtomicWriteFile;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::bundle::{Bundle, RemoteSkill};
+use crate::bundle::{Bundle, BundleSet, RemoteSkill};
 use crate::cli::{Cli, Command, SourceTreeArg};
 use crate::collections::{LocalRule, discover_local_collection, parse_local_rule};
 use crate::config::{CollectionConfig, Config, LOCAL_SOURCE};
@@ -80,31 +80,32 @@ pub async fn run(cli: Cli) -> Result<()> {
 async fn run_inner(cli: Cli, output: &Output) -> Result<()> {
     output.phase("Preparing workspace");
     let mut paths = AppPaths::resolve(cli.config_dir, cli.data_dir)?;
-    let read_only_config = matches!(
-        cli.command,
-        Command::Bundle { .. }
-            | Command::Deploy {
-                bundle: Some(_),
-                ..
-            }
-    );
+    let read_only_config = match &cli.command {
+        Command::Bundle { .. } => true,
+        Command::Deploy { bundles, .. } => !bundles.is_empty(),
+        Command::Update { .. } => false,
+    };
     if !read_only_config {
         tokio::fs::create_dir_all(&paths.config_dir).await?;
     }
     paths.config_dir = tokio::fs::canonicalize(&paths.config_dir).await?;
     paths.data_dir = canonicalize_with_missing(&paths.data_dir).await?;
     reject_overlap(&paths.config_dir, &paths.data_dir)?;
-    let bundle_root = if let Command::Deploy {
-        bundle: Some(root), ..
-    } = &cli.command
-    {
-        let root = tokio::fs::canonicalize(root)
-            .await
-            .context("failed to open bundle directory")?;
-        reject_overlap(&root, &paths.data_dir)?;
-        Some(root)
+    let bundle_roots = if let Command::Deploy { bundles, .. } = &cli.command {
+        let mut roots: Vec<PathBuf> = Vec::with_capacity(bundles.len());
+        for root in bundles {
+            let root = tokio::fs::canonicalize(root)
+                .await
+                .with_context(|| format!("failed to open bundle directory `{}`", root.display()))?;
+            reject_overlap(&root, &paths.data_dir)?;
+            for existing in &roots {
+                reject_overlap(existing, &root)?;
+            }
+            roots.push(root);
+        }
+        roots
     } else {
-        None
+        Vec::new()
     };
     // Resolve bundle paths before initializing or cleaning `data_dir` so an
     // overlapping `--output` or `--source-tree` (for example under `.staging`)
@@ -112,6 +113,7 @@ async fn run_inner(cli: Cli, output: &Output) -> Result<()> {
     let bundle_inputs = if let Command::Bundle {
         output: destination,
         source_trees,
+        sources,
     } = &cli.command
     {
         let current_dir = env::current_dir()?;
@@ -131,7 +133,7 @@ async fn run_inner(cli: Cli, output: &Output) -> Result<()> {
         reject_overlap(&destination, &paths.data_dir)?;
         let resolved_trees =
             resolve_source_trees(source_trees, &current_dir, &destination, &paths.data_dir).await?;
-        Some((destination, resolved_trees))
+        Some((destination, resolved_trees, sources.as_slice()))
     } else {
         None
     };
@@ -148,45 +150,46 @@ async fn run_inner(cli: Cli, output: &Output) -> Result<()> {
     output.phase("Reading configuration");
     let config = Config::load(&paths.config_dir.join("config.toml")).await?;
     let runtime = if matches!(cli.command, Command::Deploy { .. }) {
-        Some(resolve_runtime_paths(&config, &paths, bundle_root.as_deref()).await?)
+        Some(resolve_runtime_paths(&config, &paths, &bundle_roots).await?)
     } else {
         None
     };
     let mut lock = Lockfile::load_if_exists(&paths.config_dir.join("lock.toml")).await?;
 
-    if let Some((destination, resolved_trees)) = bundle_inputs {
+    if let Some((destination, resolved_trees, requested_sources)) = bundle_inputs {
         validate_locked(&config, &lock)?;
-        for name in resolved_trees.keys() {
-            if !config.sources.contains_key(name) {
-                bail!("unknown or local source `{name}` for --source-tree");
-            }
-        }
+        let selected_sources = resolve_bundle_sources(requested_sources, &config, &resolved_trees)?;
         output.phase("Building remote bundle");
         let materializer = SourceMaterializer::new(paths.data_dir.clone(), cli.jobs);
-        Bundle::build(&destination, &config, &lock, &materializer, &resolved_trees).await?;
+        Bundle::build(
+            &destination,
+            &config,
+            &lock,
+            &materializer,
+            &resolved_trees,
+            &selected_sources,
+        )
+        .await?;
         output.finish();
         println!("Bundle written to {}", destination.display());
         return Ok(());
     }
 
-    let (ready, bundle_skills, mut errors, update_reports) = if let Some(root) = &bundle_root {
+    let (ready, bundle_skills, mut errors, update_reports) = if !bundle_roots.is_empty() {
         validate_locked(&config, &lock)?;
-        let bundle = Bundle::load(root, &config, &lock).await?;
+        let bundles = BundleSet::load(&bundle_roots, &config, &lock).await?;
         let mut ready = BTreeMap::new();
         let mut errors = Vec::new();
         output.phase("Importing remote bundle (offline)");
-        for name in bundle.source_names() {
-            match bundle
-                .import_source(root, &paths.data_dir, name, &config)
-                .await
-            {
+        for name in bundles.source_names() {
+            match bundles.import_source(&paths.data_dir, name, &config).await {
                 Ok(source) => {
                     ready.insert(name.clone(), source);
                 }
                 Err(error) => errors.push(format!("source `{name}`: {error:#}")),
             }
         }
-        (ready, Some(bundle.skills().clone()), errors, Vec::new())
+        (ready, Some(bundles.skills().clone()), errors, Vec::new())
     } else {
         let prepared =
             prepare_sources(&config, &paths, &mut lock, &cli.command, cli.jobs, output).await?;
@@ -824,6 +827,36 @@ fn validate_locked(config: &Config, lock: &Lockfile) -> Result<()> {
     Ok(())
 }
 
+fn resolve_bundle_sources(
+    requested: &[String],
+    config: &Config,
+    resolved_trees: &BTreeMap<String, PathBuf>,
+) -> Result<BTreeSet<String>> {
+    let selected = if requested.is_empty() {
+        config.sources.keys().cloned().collect()
+    } else {
+        let mut selected = BTreeSet::new();
+        for name in requested {
+            if name.eq_ignore_ascii_case(LOCAL_SOURCE) || !config.sources.contains_key(name) {
+                bail!("unknown or local source `{name}` for --source");
+            }
+            if !selected.insert(name.clone()) {
+                bail!("duplicate --source `{name}`");
+            }
+        }
+        selected
+    };
+    for name in resolved_trees.keys() {
+        if !config.sources.contains_key(name) {
+            bail!("unknown or local source `{name}` for --source-tree");
+        }
+        if !selected.contains(name) {
+            bail!("source `{name}` for --source-tree is not selected by --source");
+        }
+    }
+    Ok(selected)
+}
+
 async fn resolve_source_trees(
     args: &[SourceTreeArg],
     current_dir: &Path,
@@ -939,7 +972,7 @@ async fn clean_staging(data_dir: &Path) -> Result<()> {
 async fn resolve_runtime_paths(
     config: &Config,
     paths: &AppPaths,
-    bundle: Option<&Path>,
+    bundles: &[PathBuf],
 ) -> Result<RuntimePaths> {
     let home = home_dir()?;
     let config_value = simplified(&paths.config_dir).to_string_lossy();
@@ -1003,7 +1036,7 @@ async fn resolve_runtime_paths(
     for internal in ["repos", "snapshots", "skills", ".staging"] {
         reserved_canonical.push(canonicalize_with_missing(&paths.data_dir.join(internal)).await?);
     }
-    if let Some(bundle) = bundle {
+    for bundle in bundles {
         reserved_canonical.push(canonicalize_with_missing(bundle).await?);
     }
 
