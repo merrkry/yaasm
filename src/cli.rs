@@ -21,11 +21,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Deploy {
-        #[arg(long, conflicts_with = "bundle")]
+        #[arg(long, conflicts_with = "bundles")]
         locked: bool,
-        /// Deploy strictly offline from a previously built remote bundle.
-        #[arg(long)]
-        bundle: Option<PathBuf>,
+        /// Deploy strictly offline from one or more previously built remote bundles.
+        #[arg(long = "bundle", value_name = "BUNDLE")]
+        bundles: Vec<PathBuf>,
     },
     /// Update remote sources and the lockfile without deploying skills.
     Update { sources: Vec<String> },
@@ -41,6 +41,9 @@ pub enum Command {
             value_parser = parse_source_tree
         )]
         source_trees: Vec<SourceTreeArg>,
+        /// Include only the named remote source(s) (defaults to all remote sources).
+        #[arg(long = "source", value_name = "NAME")]
+        sources: Vec<String>,
     },
 }
 

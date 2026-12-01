@@ -626,7 +626,16 @@ fn bundle_manifest_errors_and_input_overlap_never_write_to_the_bundle() {
     let original = fs::read_to_string(bundle.join("bundle.toml")).unwrap();
     fs::write(
         bundle.join("bundle.toml"),
-        original.replacen("version = 2", "version = 999", 1),
+        original.replacen("version = 3", "version = 999", 1),
+    )
+    .unwrap();
+    failure(
+        fixture.offline(&fixture.data, &bundle).output().unwrap(),
+        "unsupported bundle version",
+    );
+    fs::write(
+        bundle.join("bundle.toml"),
+        original.replacen("version = 3", "version = 2", 1),
     )
     .unwrap();
     failure(
@@ -1210,4 +1219,409 @@ fn bundle_source_tree_validates_inputs_and_rejects_nested_git_and_symlink_escape
             "no regular SKILL.md",
         );
     }
+}
+
+#[test]
+fn split_bundles_build_identically_from_source_flag_or_sliced_config_and_deploy_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha_repo = temp.path().join("alpha-repo");
+    let beta_repo = temp.path().join("beta-repo");
+    let local_skill = temp.path().join("local-skill");
+    let config = temp.path().join("config");
+    let build_data = temp.path().join("build-data");
+    let deploy_data = temp.path().join("deploy-data");
+    let target = temp.path().join("target");
+
+    fs::create_dir_all(alpha_repo.join("skills/one")).unwrap();
+    git(&alpha_repo, &["init", "-b", "main"]);
+    git(&alpha_repo, &["config", "core.autocrlf", "false"]);
+    fs::write(alpha_repo.join("skills/one/SKILL.md"), "alpha v1\n").unwrap();
+    git(&alpha_repo, &["add", "."]);
+    commit(&alpha_repo);
+
+    fs::create_dir_all(beta_repo.join("collection/two")).unwrap();
+    git(&beta_repo, &["init", "-b", "main"]);
+    git(&beta_repo, &["config", "core.autocrlf", "false"]);
+    fs::write(beta_repo.join("collection/two/SKILL.md"), "beta v1\n").unwrap();
+    git(&beta_repo, &["add", "."]);
+    commit(&beta_repo);
+
+    fs::create_dir_all(&local_skill).unwrap();
+    fs::write(local_skill.join("SKILL.md"), "local\n").unwrap();
+
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        format!(
+            "version = 1\ntargets = [{}]\n\
+             [sources.alpha]\ngit = {}\nref = \"main\"\n\
+             [sources.beta]\ngit = {}\nref = \"main\"\n\
+             [skills.one]\nsource = \"alpha\"\npath = \"skills/one\"\n\
+             [[collections]]\nsource = \"beta\"\npaths = [\"collection/*\"]\n\
+             [skills.live]\nsource = \"local\"\npath = {}\n",
+            toml::Value::String(target.to_string_lossy().into_owned()),
+            toml::Value::String(alpha_repo.to_string_lossy().into_owned()),
+            toml::Value::String(beta_repo.to_string_lossy().into_owned()),
+            toml::Value::String(local_skill.to_string_lossy().into_owned()),
+        ),
+    )
+    .unwrap();
+    success(command(&config, &build_data, &["update"]).output().unwrap());
+
+    // Build split bundles using `--source` from the full configuration.
+    let bundle_alpha = temp.path().join("bundle-alpha");
+    let bundle_beta = temp.path().join("bundle-beta");
+    success(
+        command(&config, &build_data, &["bundle", "--output"])
+            .arg(&bundle_alpha)
+            .args(["--source", "alpha"])
+            .output()
+            .unwrap(),
+    );
+    success(
+        command(&config, &build_data, &["bundle", "--output"])
+            .arg(&bundle_beta)
+            .args(["--source", "beta"])
+            .output()
+            .unwrap(),
+    );
+
+    // Building `alpha` from a single-source sliced config + lockfile + `--source-tree`
+    // must produce byte-for-byte identical bundle contents.
+    let full_lock: toml::Value =
+        toml::from_str(&fs::read_to_string(config.join("lock.toml")).unwrap()).unwrap();
+    let mut sliced_lock = toml::map::Map::new();
+    sliced_lock.insert("version".into(), toml::Value::Integer(1));
+    let mut sliced_sources = toml::map::Map::new();
+    sliced_sources.insert("alpha".into(), full_lock["sources"]["alpha"].clone());
+    sliced_lock.insert("sources".into(), toml::Value::Table(sliced_sources));
+
+    let sliced_config = temp.path().join("sliced-alpha-config");
+    fs::create_dir_all(&sliced_config).unwrap();
+    fs::write(
+        sliced_config.join("config.toml"),
+        format!(
+            "version = 1\ntargets = []\n\
+             [sources.alpha]\ngit = {}\nref = \"main\"\n\
+             [skills.one]\nsource = \"alpha\"\npath = \"skills/one\"\n",
+            toml::Value::String(alpha_repo.to_string_lossy().into_owned()),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        sliced_config.join("lock.toml"),
+        toml::to_string_pretty(&toml::Value::Table(sliced_lock)).unwrap(),
+    )
+    .unwrap();
+    let bundle_alpha_sliced = temp.path().join("bundle-alpha-sliced");
+    success(
+        offline_command(
+            temp.path(),
+            &sliced_config,
+            &temp.path().join("sliced-data"),
+            &["bundle", "--output"],
+        )
+        .arg(&bundle_alpha_sliced)
+        .arg("--source-tree")
+        .arg(format!("alpha={}", alpha_repo.display()))
+        .output()
+        .unwrap(),
+    );
+    assert_eq!(tree(&bundle_alpha), tree(&bundle_alpha_sliced));
+
+    // Deploy both split bundles strictly offline.
+    success(
+        offline_command(temp.path(), &config, &deploy_data, &["deploy"])
+            .arg("--bundle")
+            .arg(&bundle_alpha_sliced)
+            .arg("--bundle")
+            .arg(&bundle_beta)
+            .output()
+            .unwrap(),
+    );
+    assert!(!temp.path().join("process.log").exists());
+    assert_eq!(
+        fs::read_to_string(target.join("one/SKILL.md")).unwrap(),
+        "alpha v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("two/SKILL.md")).unwrap(),
+        "beta v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("live/SKILL.md")).unwrap(),
+        "local\n"
+    );
+
+    // Update only `beta`, rebuild only `bundle-beta`, and reuse the unchanged `bundle-alpha`.
+    fs::write(beta_repo.join("collection/two/SKILL.md"), "beta v2\n").unwrap();
+    git(&beta_repo, &["add", "."]);
+    commit(&beta_repo);
+    success(
+        command(&config, &build_data, &["update", "beta"])
+            .output()
+            .unwrap(),
+    );
+    let bundle_beta_v2 = temp.path().join("bundle-beta-v2");
+    success(
+        command(&config, &build_data, &["bundle", "--output"])
+            .arg(&bundle_beta_v2)
+            .args(["--source", "beta"])
+            .output()
+            .unwrap(),
+    );
+    success(
+        offline_command(temp.path(), &config, &deploy_data, &["deploy"])
+            .arg("--bundle")
+            .arg(&bundle_alpha)
+            .arg("--bundle")
+            .arg(&bundle_beta_v2)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("one/SKILL.md")).unwrap(),
+        "alpha v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("two/SKILL.md")).unwrap(),
+        "beta v2\n"
+    );
+
+    // Corrupting an object in one bundle isolates failure to that source while the sibling deploys.
+    let beta_manifest: toml::Value =
+        toml::from_str(&fs::read_to_string(bundle_beta_v2.join("bundle.toml")).unwrap()).unwrap();
+    let beta_sha = beta_manifest["sources"]["beta"]["files"]["collection/two/SKILL.md"]["sha256"]
+        .as_str()
+        .unwrap();
+    fs::write(bundle_beta_v2.join("objects").join(beta_sha), "corrupt\n").unwrap();
+    let isolated_data = temp.path().join("isolated-data");
+    failure(
+        offline_command(temp.path(), &config, &isolated_data, &["deploy"])
+            .arg("--bundle")
+            .arg(&bundle_alpha)
+            .arg("--bundle")
+            .arg(&bundle_beta_v2)
+            .output()
+            .unwrap(),
+        "bundle integrity check failed",
+    );
+    assert_eq!(
+        fs::read_to_string(isolated_data.join("skills/one/SKILL.md")).unwrap(),
+        "alpha v1\n"
+    );
+    assert!(!isolated_data.join("skills/two").exists());
+}
+
+#[test]
+fn split_bundles_reject_mismatches_conflicts_duplicates_and_invalid_source_flags() {
+    let temp = tempfile::tempdir().unwrap();
+    let alpha_repo = temp.path().join("alpha-repo");
+    let beta_repo = temp.path().join("beta-repo");
+    let config = temp.path().join("config");
+    let build_data = temp.path().join("build-data");
+    let deploy_data = temp.path().join("deploy-data");
+    let target = temp.path().join("target");
+
+    fs::create_dir_all(alpha_repo.join("collection/Shared")).unwrap();
+    git(&alpha_repo, &["init", "-b", "main"]);
+    git(&alpha_repo, &["config", "core.autocrlf", "false"]);
+    fs::write(alpha_repo.join("collection/Shared/SKILL.md"), "alpha\n").unwrap();
+    git(&alpha_repo, &["add", "."]);
+    commit(&alpha_repo);
+
+    fs::create_dir_all(beta_repo.join("collection/other")).unwrap();
+    git(&beta_repo, &["init", "-b", "main"]);
+    git(&beta_repo, &["config", "core.autocrlf", "false"]);
+    fs::write(beta_repo.join("collection/other/SKILL.md"), "beta\n").unwrap();
+    git(&beta_repo, &["add", "."]);
+    commit(&beta_repo);
+
+    fs::create_dir_all(&config).unwrap();
+    let write_config = |beta_rule: &str| {
+        fs::write(
+            config.join("config.toml"),
+            format!(
+                "version = 1\ntargets = [{}]\n\
+                 [sources.alpha]\ngit = {}\nref = \"main\"\n\
+                 [sources.beta]\ngit = {}\nref = \"main\"\n\
+                 [[collections]]\nsource = \"alpha\"\npaths = [\"collection/*\"]\n\
+                 [[collections]]\nsource = \"beta\"\npaths = [{}]\n",
+                toml::Value::String(target.to_string_lossy().into_owned()),
+                toml::Value::String(alpha_repo.to_string_lossy().into_owned()),
+                toml::Value::String(beta_repo.to_string_lossy().into_owned()),
+                toml::Value::String(beta_rule.to_owned()),
+            ),
+        )
+        .unwrap();
+    };
+    write_config("collection/*");
+    success(command(&config, &build_data, &["update"]).output().unwrap());
+
+    // Invalid `--source` combinations fail before creating output.
+    let bad_output = temp.path().join("bad-bundle");
+    failure(
+        command(&config, &build_data, &["bundle", "--output"])
+            .arg(&bad_output)
+            .args(["--source", "missing"])
+            .output()
+            .unwrap(),
+        "unknown or local source `missing` for --source",
+    );
+    failure(
+        command(&config, &build_data, &["bundle", "--output"])
+            .arg(&bad_output)
+            .args(["--source", "local"])
+            .output()
+            .unwrap(),
+        "unknown or local source `local` for --source",
+    );
+    failure(
+        command(&config, &build_data, &["bundle", "--output"])
+            .arg(&bad_output)
+            .args(["--source", "alpha", "--source", "alpha"])
+            .output()
+            .unwrap(),
+        "duplicate --source `alpha`",
+    );
+    failure(
+        command(&config, &build_data, &["bundle", "--output"])
+            .arg(&bad_output)
+            .args(["--source", "alpha", "--source-tree"])
+            .arg(format!("beta={}", beta_repo.display()))
+            .output()
+            .unwrap(),
+        "source `beta` for --source-tree is not selected by --source",
+    );
+    assert!(!bad_output.exists());
+
+    let bundle_alpha = temp.path().join("bundle-alpha");
+    let bundle_alpha_copy = temp.path().join("bundle-alpha-copy");
+    let bundle_beta = temp.path().join("bundle-beta");
+    for (out, src) in [
+        (&bundle_alpha, "alpha"),
+        (&bundle_alpha_copy, "alpha"),
+        (&bundle_beta, "beta"),
+    ] {
+        success(
+            command(&config, &build_data, &["bundle", "--output"])
+                .arg(out)
+                .args(["--source", src])
+                .output()
+                .unwrap(),
+        );
+    }
+
+    // Missing source bundle fails globally.
+    failure(
+        offline_command(temp.path(), &config, &deploy_data, &["deploy"])
+            .arg("--bundle")
+            .arg(&bundle_alpha)
+            .output()
+            .unwrap(),
+        "bundle does not match remote configuration and lockfile",
+    );
+
+    // Passing the same bundle path twice fails overlap check before initializing data dir.
+    let fresh_data = temp.path().join("fresh-data");
+    failure(
+        offline_command(temp.path(), &config, &fresh_data, &["deploy"])
+            .arg("--bundle")
+            .arg(&bundle_alpha)
+            .arg("--bundle")
+            .arg(&bundle_alpha)
+            .output()
+            .unwrap(),
+        "paths must not be equal or nested",
+    );
+    assert!(!fresh_data.exists());
+
+    // Two distinct bundles providing the same source fail with duplicate source error.
+    failure(
+        offline_command(temp.path(), &config, &deploy_data, &["deploy"])
+            .arg("--bundle")
+            .arg(&bundle_alpha)
+            .arg("--bundle")
+            .arg(&bundle_alpha_copy)
+            .arg("--bundle")
+            .arg(&bundle_beta)
+            .output()
+            .unwrap(),
+        "duplicate bundle source `alpha`",
+    );
+
+    // Changing one source's selection invalidates its bundle's per-source selection fingerprint.
+    write_config("collection/other");
+    failure(
+        offline_command(temp.path(), &config, &deploy_data, &["deploy"])
+            .arg("--bundle")
+            .arg(&bundle_alpha)
+            .arg("--bundle")
+            .arg(&bundle_beta)
+            .output()
+            .unwrap(),
+        "bundle does not match remote configuration and lockfile",
+    );
+    write_config("collection/*");
+
+    // Cross-bundle skill name collision under ASCII case folding stops deployment globally.
+    fs::create_dir_all(beta_repo.join("collection/shared")).unwrap();
+    fs::write(
+        beta_repo.join("collection/shared/SKILL.md"),
+        "beta conflict\n",
+    )
+    .unwrap();
+    git(&beta_repo, &["add", "."]);
+    commit(&beta_repo);
+
+    // Lock beta independently using a single-source config so both bundles build validly on their own.
+    let beta_only_config = temp.path().join("beta-only-config");
+    fs::create_dir_all(&beta_only_config).unwrap();
+    fs::write(
+        beta_only_config.join("config.toml"),
+        format!(
+            "version = 1\ntargets = []\n\
+             [sources.beta]\ngit = {}\nref = \"main\"\n\
+             [[collections]]\nsource = \"beta\"\npaths = [\"collection/*\"]\n",
+            toml::Value::String(beta_repo.to_string_lossy().into_owned()),
+        ),
+    )
+    .unwrap();
+    let beta_only_data = temp.path().join("beta-only-data");
+    success(
+        command(&beta_only_config, &beta_only_data, &["update"])
+            .output()
+            .unwrap(),
+    );
+    let bundle_beta_conflict = temp.path().join("bundle-beta-conflict");
+    success(
+        command(&beta_only_config, &beta_only_data, &["bundle", "--output"])
+            .arg(&bundle_beta_conflict)
+            .output()
+            .unwrap(),
+    );
+
+    // Update the combined lockfile with beta's new revision.
+    let mut combined_lock: toml::Value =
+        toml::from_str(&fs::read_to_string(config.join("lock.toml")).unwrap()).unwrap();
+    let beta_lock: toml::Value =
+        toml::from_str(&fs::read_to_string(beta_only_config.join("lock.toml")).unwrap()).unwrap();
+    combined_lock["sources"]["beta"] = beta_lock["sources"]["beta"].clone();
+    fs::write(
+        config.join("lock.toml"),
+        toml::to_string_pretty(&combined_lock).unwrap(),
+    )
+    .unwrap();
+
+    failure(
+        offline_command(temp.path(), &config, &deploy_data, &["deploy"])
+            .arg("--bundle")
+            .arg(&bundle_alpha)
+            .arg("--bundle")
+            .arg(&bundle_beta_conflict)
+            .output()
+            .unwrap(),
+        "conflicts with",
+    );
+    assert!(!target.exists());
 }

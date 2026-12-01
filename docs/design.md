@@ -242,7 +242,7 @@ Sources are siblings, and unrelated sources continue independently. If two resol
 
 A bundle contains selected network skills and their locked identities. Local skills, local collections, and targets are excluded. Construction does not expand deployment environment variables, inspect local skill directories, or touch targets. The same remote configuration and lockfile produce the same bundle file bytes and Unix modes across build locations.
 
-The directory format is versioned independently of the configuration and lockfile (currently version 2):
+The directory format is versioned independently of the configuration and lockfile (currently version 3):
 
 ```text
 remote-bundle/
@@ -250,22 +250,24 @@ remote-bundle/
   objects/<sha256>
 ```
 
-`bundle.toml` contains `version`, `selection_fingerprint`, and these sorted maps:
+`bundle.toml` contains `version` and these sorted maps:
 
-- `selection_fingerprint`: SHA-256 digest of the canonicalized remote explicit skills and remote collections from `config.toml`.
+- `sources.<name>.selection_fingerprint`: SHA-256 digest of the canonicalized remote explicit skills and remote collections for `<name>` from `config.toml`.
 - `sources.<name>.locked`: the source fingerprint and locked revision, including unused sources.
 - `sources.<name>.files.<repository-relative-path>`: `kind` (`file`, `executable`, or `symlink`) and the object's lowercase hexadecimal `sha256` digest.
 - `skills.<name>`: the resolved network source name and normalized repository-relative path for both explicit and collection-discovered remote skills. The empty path selects the repository root.
+
+`bundle --source NAME` can be repeated to restrict a bundle to a subset of configured remote sources (defaulting to all remote sources). Because each source records its own `selection_fingerprint`, a single-source bundle built with `--source NAME` is identical to one built from a configuration and lockfile sliced to that source alone.
 
 All objects are regular files. File objects contain raw Git blob bytes; symlink objects contain the original link target bytes. Git checkout filters, line-ending conversion, and the build machine's symlink support do not affect the format. Repository URLs are represented by fingerprints rather than copied into the manifest. Bundle metadata contains no absolute build paths, timestamps, or deployment links.
 
 Selected trees must have regular tracked `SKILL.md` files and no Git submodules. Bundle paths use UTF-8 and forward slashes. YAASM rejects parent components, Windows reserved names and filename characters, trailing dots or spaces, ASCII case conflicts, and files used as parent directories. Invalid paths fail the build rather than being renamed. The destination filesystem can impose further filename and path-length restrictions; restoration errors fail the source. Git LFS pointers remain pointer files.
 
-When `--source-tree NAME=DIR` is supplied to `bundle`, YAASM reads that source directly from `DIR` instead of Git while still recording its locked fingerprint and revision from `lock.toml`. Supplying `--source-tree` for every referenced network source allows fully offline bundle construction without Git. YAASM ignores a top-level `.git` entry in `DIR`, rejects nested `.git` entries inside selected skill trees, never traverses symlinks, and exports symlinks as `symlink` objects verbatim. On Unix, regular files with any execute bit (`0o111`) are recorded as `executable`; on Windows, regular files are recorded as `file` because the filesystem has no Unix executable bit.
+When `--source-tree NAME=DIR` is supplied to `bundle`, YAASM reads that source directly from `DIR` instead of Git while still recording its locked fingerprint and revision from `lock.toml`. Supplying `--source-tree` for every selected network source allows fully offline bundle construction without Git. YAASM ignores a top-level `.git` entry in `DIR`, rejects nested `.git` entries inside selected skill trees, never traverses symlinks, and exports symlinks as `symlink` objects verbatim. On Unix, regular files with any execute bit (`0o111`) are recorded as `executable`; on Windows, regular files are recorded as `file` because the filesystem has no Unix executable bit.
 
 ### Offline import and lifetime
 
-`deploy --bundle DIR` deploys strictly offline without invoking child processes or changing the lockfile. It reads the deployment machine's current configuration and lockfile. The source names, fingerprints, revisions, and remote selection fingerprint must match the manifest exactly. Local skills, local collections, and targets may differ between machines or invocations. Unsupported format versions and identity mismatches stop deployment globally before changing skill links. Missing or stale lock entries also fail; YAASM never resolves them from a remote.
+`deploy --bundle DIR` deploys strictly offline without invoking child processes or changing the lockfile. `--bundle` may be repeated to combine multiple disjoint bundles. It reads the deployment machine's current configuration and lockfile. Across the supplied bundles, source names must not duplicate, skill names must not collide under ASCII case folding, and the combined source names, fingerprints, revisions, and per-source selection fingerprints must match the configuration and lockfile exactly. Local skills, local collections, and targets may differ between machines or invocations. Unsupported format versions, duplicate sources, cross-bundle skill conflicts, and identity mismatches stop deployment globally before changing skill links. Missing or stale lock entries also fail; YAASM never resolves them from a remote.
 
 For each source, YAASM validates its file map, reads every referenced object, and verifies its SHA-256 digest. This check runs even when a previous import exists. A missing object, invalid path, corrupt object, or unsupported symlink fails that source without network recovery. Other sources and live local skills can still deploy. Failed skills retain their previous links, and the existing target cleanup barriers and data cleanup ordering apply.
 
